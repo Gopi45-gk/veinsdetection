@@ -1,0 +1,61 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #07111f;
+    color: #f3f7fc;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+}
+
+.medical-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(0, 212, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 212, 255, 0.045) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+.glass-panel {
+  background: rgba(16, 35, 56, 0.78);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(0, 212, 255, 0.16);
+}
+
+@keyframes scanSweep {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.9;
+  }
+  85% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(520%);
+    opacity: 0;
+  }
+}
+
+.animate-scan-sweep {
+  animation: scanSweep 2.6s ease-in-out infinite;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #07111f;
+}
+::-webkit-scrollbar-thumb {
+  background: #1a3554;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #00d4ff;
+}

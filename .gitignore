@@ -1,0 +1,13 @@
+# Dependencies & build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.venv/
+*.log
+
+# Cloned upstream CUBITAL repo & large model/dataset binaries (>100MB)
+CUBITAL/
+backend/sample_images/
+datasets/

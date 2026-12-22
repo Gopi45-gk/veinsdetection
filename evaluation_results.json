@@ -1,0 +1,21 @@
+{
+  "summary": {
+    "evaluation_target": "CUBITAL Held-Out Test Split (10% of subset.zip)",
+    "num_test_images": 1,
+    "dice_mean": 0.4476,
+    "dice_std": 0.0,
+    "iou_mean": 0.2883,
+    "iou_std": 0.0,
+    "precision_mean": 0.5205,
+    "recall_mean": 0.3926
+  },
+  "per_image": [
+    {
+      "dice": 0.44760820045558086,
+      "iou": 0.28833455612619224,
+      "precision": 0.5205298013245033,
+      "recall": 0.3926073926073926,
+      "image": "9.png"
+    }
+  ]
+}

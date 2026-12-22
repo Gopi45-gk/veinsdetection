@@ -1,0 +1,140 @@
+// Clearly labeled Demonstration Mode data used ONLY when backend is offline or user selects Demo Mode.
+// Never presented as real patient measurements.
+
+export const DEMO_SCAN_RESULT = {
+  scan_id: 'DEMO-20261222-001',
+  mode: 'demo',
+  model_name: 'CUBITAL Multi-Task U-Net (Demonstration Mode)',
+  processing_status: 'completed',
+  created_at: '2026-12-22T06:00:00Z',
+  image_reference: 'demo_nir_antecubital_sample.png',
+  inference_time_ms: 118.4,
+  total_pipeline_ms: 164.2,
+  detected_veins_count: 3,
+  model_confidence: 88.2,
+  image_quality: {
+    image_quality_score: 84.5,
+    sharpness: 88.0,
+    brightness: 82.0,
+    contrast: 83.5,
+    warnings: [],
+  },
+  antecubital_fossa: {
+    x_px: 262,
+    y_px: 248,
+    angle_deg: 14.5,
+  },
+  candidates: [
+    {
+      vein_id: 'V1',
+      rank: 1,
+      assessment_score: 89.4,
+      segmentation_confidence: 92.6,
+      apparent_width_px: 12.4,
+      visible_continuity: 91.0,
+      visibility_score: 87.5,
+      image_quality: 84.5,
+      low_confidence_flag: false,
+      centroid: [258, 240],
+      bbox: [210, 95, 92, 310],
+      centerline: [
+        [224, 105],
+        [236, 150],
+        [249, 195],
+        [258, 240],
+        [268, 290],
+        [279, 345],
+        [290, 395],
+      ],
+      rationale:
+        'Highest image-based assessment score (89.4/100) driven by 92.6% segmentation confidence, 12.4 px apparent width, and 91.0% visible continuity. Requires clinical verification.',
+    },
+    {
+      vein_id: 'V2',
+      rank: 2,
+      assessment_score: 79.1,
+      segmentation_confidence: 87.3,
+      apparent_width_px: 9.8,
+      visible_continuity: 80.5,
+      visibility_score: 76.2,
+      image_quality: 84.5,
+      low_confidence_flag: false,
+      centroid: [165, 225],
+      bbox: [130, 110, 68, 250],
+      centerline: [
+        [142, 118],
+        [152, 165],
+        [165, 225],
+        [176, 285],
+        [184, 345],
+      ],
+      rationale:
+        'Ranked #2 (10.3 pts below V1) with 87.3% confidence, 9.8 px apparent width, and 76.2% visibility score.',
+    },
+    {
+      vein_id: 'V3',
+      rank: 3,
+      assessment_score: 64.8,
+      segmentation_confidence: 74.8,
+      apparent_width_px: 6.4,
+      visible_continuity: 63.0,
+      visibility_score: 61.5,
+      image_quality: 84.5,
+      low_confidence_flag: false,
+      centroid: [344, 275],
+      bbox: [318, 175, 52, 195],
+      centerline: [
+        [326, 185],
+        [335, 230],
+        [344, 275],
+        [355, 325],
+        [362, 360],
+      ],
+      rationale:
+        'Ranked #3 (24.6 pts below V1) with 74.8% confidence, 6.4 px apparent width, and 61.5% visibility score.',
+    },
+  ],
+  images: {
+    original_image: '',
+    preprocessed_image: '',
+    segmentation_mask: '',
+    overlay_image: '',
+  },
+  warnings: [
+    'DEMONSTRATION MODE: Displaying illustrative sample data. Connect backend or upload an image for live CUBITAL U-Net inference.',
+  ],
+  scoring_methodology:
+    'Weighted image-feature index: 35% Segmentation Confidence + 25% Visible Continuity + 25% Local Contrast Visibility + 15% Normalized Apparent Width.',
+  clinical_disclaimer:
+    'Decision-support prototype only. Image-based rankings do not measure vessel depth or blood flow and do not determine clinical suitability or cannulation safety. Verify with a qualified healthcare professional.',
+};
+
+export const ANONYMIZED_PATIENT_RECORDS = [
+  {
+    record_id: 'ANON-PT-4091',
+    session_date: '2026-12-22',
+    region: 'Left Antecubital Fossa',
+    lighting: 'NIR 940nm',
+    scans_count: 2,
+    avg_quality: 86.2,
+    status: 'Verified by Clinician',
+  },
+  {
+    record_id: 'ANON-PT-4092',
+    session_date: '2026-12-22',
+    region: 'Right Antecubital Fossa',
+    lighting: 'NIR 940nm',
+    scans_count: 1,
+    avg_quality: 79.4,
+    status: 'Pending Review',
+  },
+  {
+    record_id: 'ANON-PT-4093',
+    session_date: '2026-12-21',
+    region: 'Left Forearm',
+    lighting: 'NIR 850nm',
+    scans_count: 3,
+    avg_quality: 91.0,
+    status: 'Verified by Clinician',
+  },
+];
