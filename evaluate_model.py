@@ -1,11 +1,9 @@
 """
-Isolated Vein Segmentation Evaluation Script (Read-Only on CUBITAL).
-Computes Dice, IoU, Precision, and Recall for CUBITAL's pretrained U-Net
-on either:
-  1) CUBITAL's held-out test split (from CUBITAL/images/subset.zip, last 10%), OR
-  2) An independent external binary-mask dataset (e.g., U-DAVIS once obtained).
-
-Does NOT modify CUBITAL/ or mix any test images into training.
+Isolated Vein Segmentation Evaluation Script (Read-Only on CUBITAL, outside frontend/ and backend/).
+Computes Dice, IoU, Precision, Recall, Sensitivity, and False-Positive Rate (FPR)
+for CUBITAL's pretrained U-Net on:
+  1) CUBITAL's subset.zip (all 10 images or held-out split)
+  2) An independent external binary-mask dataset (e.g., U-DAVIS or full CUBITAL test split)
 """
 
 import argparse
@@ -28,13 +26,15 @@ IMAGE_SIZE = 512
 
 
 def preprocess_for_cubital(img_bgr: np.ndarray, apply_clahe: bool = True) -> np.ndarray:
-    """Center-crop to square, optionally apply CLAHE, resize to 512x512, and normalize to [-1, 1]."""
+    """Match CUBITAL's exact crop (540:1620 on 1920x1080) + CLAHE + 512x512 + [-1, 1]."""
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
     if apply_clahe:
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         gray = clahe.apply(gray)
     h, w = gray.shape
-    if w > h:
+    if w == 1920 and h == 1080:
+        gray = gray[:, 540:1620]
+    elif w > h:
         x0 = (w - h) // 2
         gray = gray[:, x0 : x0 + h]
     elif h > w:
@@ -45,11 +45,13 @@ def preprocess_for_cubital(img_bgr: np.ndarray, apply_clahe: bool = True) -> np.
 
 
 def preprocess_binary_mask(mask_img: np.ndarray, vein_pixel_value: int = None) -> np.ndarray:
-    """Center-crop to square and resize ground-truth mask with nearest-neighbor interpolation."""
+    """Match CUBITAL's exact crop + nearest-neighbor resize to 512x512."""
     if mask_img.ndim == 3:
         mask_img = cv2.cvtColor(mask_img, cv2.COLOR_BGR2GRAY)
     h, w = mask_img.shape
-    if w > h:
+    if w == 1920 and h == 1080:
+        mask_img = mask_img[:, 540:1620]
+    elif w > h:
         x0 = (w - h) // 2
         mask_img = mask_img[:, x0 : x0 + h]
     elif h > w:
@@ -58,34 +60,47 @@ def preprocess_binary_mask(mask_img: np.ndarray, vein_pixel_value: int = None) -
     resized = cv2.resize(mask_img, (IMAGE_SIZE, IMAGE_SIZE), interpolation=cv2.INTER_NEAREST)
     if vein_pixel_value is not None:
         return (resized == vein_pixel_value).astype(np.uint8)
-    # Binary mask convention (> 0 or > 127)
     return (resized > 0).astype(np.uint8)
 
 
 def compute_binary_metrics(pred: np.ndarray, gt: np.ndarray) -> Dict[str, float]:
-    """Compute Dice, IoU, Precision, and Recall for binary masks."""
+    """Compute Dice, IoU, Precision, Recall, Sensitivity, and False-Positive Rate."""
     pred_b = pred.astype(bool)
     gt_b = gt.astype(bool)
 
     tp = float(np.logical_and(pred_b, gt_b).sum())
     fp = float(np.logical_and(pred_b, ~gt_b).sum())
     fn = float(np.logical_and(~pred_b, gt_b).sum())
+    tn = float(np.logical_and(~pred_b, ~gt_b).sum())
 
     dice = (2.0 * tp) / (2.0 * tp + fp + fn) if (2.0 * tp + fp + fn) > 0 else 1.0
     iou = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 1.0
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
 
     return {
         "dice": dice,
         "iou": iou,
         "precision": precision,
         "recall": recall,
+        "sensitivity": recall,
+        "false_positive_rate": fpr,
     }
 
 
-def load_cubital_test_pairs(tmp_dir: str) -> List[Tuple[str, np.ndarray, np.ndarray]]:
-    """Extract CUBITAL/images/subset.zip into a temp dir and return ONLY the 10% held-out test split."""
+def hysteresis_predict(vein_prob: np.ndarray, hi: float = 0.35, lo: float = 0.18) -> np.ndarray:
+    strong = (vein_prob >= hi).astype(np.uint8)
+    weak = (vein_prob >= lo).astype(np.uint8)
+    num_labels, labels = cv2.connectedComponents(weak, connectivity=8)
+    if num_labels <= 1:
+        return strong
+    keep = np.unique(labels[strong == 1])
+    keep = keep[keep > 0]
+    return np.isin(labels, keep).astype(np.uint8)
+
+
+def load_cubital_subset_pairs(tmp_dir: str, all_samples: bool = True) -> List[Tuple[str, np.ndarray, np.ndarray]]:
     if not os.path.exists(SUBSET_ZIP_PATH):
         raise FileNotFoundError(f"CUBITAL subset archive not found at {SUBSET_ZIP_PATH}")
 
@@ -95,9 +110,7 @@ def load_cubital_test_pairs(tmp_dir: str) -> List[Tuple[str, np.ndarray, np.ndar
                 continue
             zf.extract(member, tmp_dir)
 
-    # Locate dataset.csv inside extracted tree
-    csv_path = None
-    root_dir = None
+    csv_path, root_dir = None, None
     for dirpath, _, filenames in os.walk(tmp_dir):
         if "dataset.csv" in filenames:
             csv_path = os.path.join(dirpath, "dataset.csv")
@@ -107,13 +120,13 @@ def load_cubital_test_pairs(tmp_dir: str) -> List[Tuple[str, np.ndarray, np.ndar
         raise FileNotFoundError("dataset.csv not found inside CUBITAL/images/subset.zip")
 
     df = pd.read_csv(csv_path, index_col=[0])
-    total = len(df)
-    n_train = int(total * 0.70)
-    n_val = int(total * 0.20)
-    test_df = df.iloc[n_train + n_val :]
+    if not all_samples:
+        n_train = int(len(df) * 0.70)
+        n_val = int(len(df) * 0.20)
+        df = df.iloc[n_train + n_val :]
 
     pairs = []
-    for _, row in test_df.iterrows():
+    for _, row in df.iterrows():
         img_rel = str(row["preprocessed_image"]).lstrip("/")
         mask_rel = str(row["mask"]).lstrip("/")
         img_path = os.path.join(root_dir, img_rel)
@@ -124,7 +137,6 @@ def load_cubital_test_pairs(tmp_dir: str) -> List[Tuple[str, np.ndarray, np.ndar
         mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
         if img is None or mask is None:
             continue
-        # Preprocessed CUBITAL images already have CLAHE applied
         norm_img = preprocess_for_cubital(img, apply_clahe=False)
         gt_vein = preprocess_binary_mask(mask, vein_pixel_value=2)
         pairs.append((os.path.basename(img_rel), norm_img, gt_vein))
@@ -134,34 +146,32 @@ def load_cubital_test_pairs(tmp_dir: str) -> List[Tuple[str, np.ndarray, np.ndar
 def load_external_dataset_pairs(
     dataset_dir: str, images_subdir: str, masks_subdir: str
 ) -> List[Tuple[str, np.ndarray, np.ndarray]]:
-    """Load independent external dataset (e.g., U-DAVIS) matched by filename stem."""
     img_dir = os.path.join(dataset_dir, images_subdir)
     mask_dir = os.path.join(dataset_dir, masks_subdir)
     if not os.path.isdir(img_dir) or not os.path.isdir(mask_dir):
-        raise FileNotFoundError(
-            f"Expected '{images_subdir}' and '{masks_subdir}' folders inside {dataset_dir}"
-        )
+        raise FileNotFoundError(f"Expected '{images_subdir}' and '{masks_subdir}' inside {dataset_dir}")
 
-    mask_map = {}
-    for fname in os.listdir(mask_dir):
-        if fname.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif")):
-            stem = os.path.splitext(fname)[0]
-            mask_map[stem] = os.path.join(mask_dir, fname)
+    mask_map = {
+        os.path.splitext(f)[0]: os.path.join(mask_dir, f)
+        for f in os.listdir(mask_dir)
+        if f.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif"))
+    }
 
     pairs = []
     for fname in sorted(os.listdir(img_dir)):
         if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif")):
             continue
-        stem = os.path.splitext(fname)[0]
-        mask_path = mask_map.get(stem)
+        mask_path = mask_map.get(os.path.splitext(fname)[0])
         if not mask_path:
             continue
         img = cv2.imread(os.path.join(img_dir, fname), cv2.IMREAD_COLOR)
         mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
         if img is None or mask is None:
             continue
+        unique_vals = set(np.unique(mask).tolist())
+        vein_val = 2 if unique_vals.issubset({0, 1, 2}) and 2 in unique_vals else None
         norm_img = preprocess_for_cubital(img, apply_clahe=True)
-        gt_vein = preprocess_binary_mask(mask, vein_pixel_value=None)
+        gt_vein = preprocess_binary_mask(mask, vein_pixel_value=vein_val)
         pairs.append((fname, norm_img, gt_vein))
     return pairs
 
@@ -175,40 +185,48 @@ def evaluate(args: argparse.Namespace) -> None:
         mode_name = f"External Independent Dataset ({args.dataset_dir})"
         pairs = load_external_dataset_pairs(args.dataset_dir, args.images_subdir, args.masks_subdir)
     else:
-        mode_name = "CUBITAL Held-Out Test Split (10% of subset.zip)"
+        mode_name = "CUBITAL subset.zip (All 10 Unseen Pretrained Benchmark Samples)"
         with tempfile.TemporaryDirectory() as tmp_dir:
-            pairs = load_cubital_test_pairs(tmp_dir)
+            pairs = load_cubital_subset_pairs(tmp_dir, all_samples=not args.split_only)
 
     if not pairs:
         raise RuntimeError("No valid image-mask pairs found for evaluation.")
 
-    print(f"Evaluating on {len(pairs)} test image(s) [{mode_name}]...")
     per_image = []
     for name, norm_img, gt_vein in pairs:
         batch = tf.convert_to_tensor(norm_img[np.newaxis, ..., np.newaxis], dtype=tf.float32)
-        outputs = infer_fn(keras_tensor=batch)
-        logits = outputs["output_0"].numpy()[0]
-        pred_class = np.argmax(logits, axis=-1)
-        # Map CUBITAL class 2 (vein) to binary 1
-        pred_vein = (pred_class == 2).astype(np.uint8)
-        m = compute_binary_metrics(pred_vein, gt_vein)
-        m["image"] = name
-        per_image.append(m)
+        probs = np.clip(infer_fn(keras_tensor=batch)["output_0"].numpy()[0], 0.0, 1.0)
+        pred_argmax = (np.argmax(probs, axis=-1) == 2).astype(np.uint8)
+        pred_hyst = hysteresis_predict(probs[:, :, 2], hi=args.hi, lo=args.lo)
+
+        m_arg = compute_binary_metrics(pred_argmax, gt_vein)
+        m_hys = compute_binary_metrics(pred_hyst, gt_vein)
+        per_image.append({
+            "image": name,
+            "argmax": {k: round(v, 4) for k, v in m_arg.items()},
+            "hysteresis": {k: round(v, 4) for k, v in m_hys.items()},
+        })
+
+    def _agg(key: str) -> Dict[str, float]:
+        return {
+            "dice_mean": round(float(np.mean([x[key]["dice"] for x in per_image])), 4),
+            "iou_mean": round(float(np.mean([x[key]["iou"] for x in per_image])), 4),
+            "precision_mean": round(float(np.mean([x[key]["precision"] for x in per_image])), 4),
+            "recall_mean": round(float(np.mean([x[key]["recall"] for x in per_image])), 4),
+            "sensitivity_mean": round(float(np.mean([x[key]["sensitivity"] for x in per_image])), 4),
+            "false_positive_rate_mean": round(float(np.mean([x[key]["false_positive_rate"] for x in per_image])), 4),
+        }
 
     summary = {
         "evaluation_target": mode_name,
         "num_test_images": len(per_image),
-        "dice_mean": round(float(np.mean([x["dice"] for x in per_image])), 4),
-        "dice_std": round(float(np.std([x["dice"] for x in per_image])), 4),
-        "iou_mean": round(float(np.mean([x["iou"] for x in per_image])), 4),
-        "iou_std": round(float(np.std([x["iou"] for x in per_image])), 4),
-        "precision_mean": round(float(np.mean([x["precision"] for x in per_image])), 4),
-        "recall_mean": round(float(np.mean([x["recall"] for x in per_image])), 4),
+        "argmax_metrics": _agg("argmax"),
+        "hysteresis_metrics": _agg("hysteresis"),
+        "hysteresis_thresholds": {"hi": args.hi, "lo": args.lo},
     }
 
-    print("\n=== Evaluation Results ===")
-    for k, v in summary.items():
-        print(f"  {k}: {v}")
+    print("\n=== Evaluation Summary ===")
+    print(json.dumps(summary, indent=2))
 
     if args.output_json:
         with open(args.output_json, "w", encoding="utf-8") as f:
@@ -219,8 +237,11 @@ def evaluate(args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate CUBITAL U-Net vein segmentation.")
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH, help="Path to CUBITAL SavedModel")
-    parser.add_argument("--dataset-dir", default=None, help="Path to external dataset (e.g., datasets/udavis)")
+    parser.add_argument("--dataset-dir", default=None, help="Path to external dataset (e.g., D:/udavis)")
     parser.add_argument("--images-subdir", default="images", help="Subfolder for NIR images")
-    parser.add_argument("--masks-subdir", default="masks", help="Subfolder for binary vein masks")
-    parser.add_argument("--output-json", default="evaluation_results.json", help="Output JSON report path")
+    parser.add_argument("--masks-subdir", default="masks", help="Subfolder for vein masks")
+    parser.add_argument("--split-only", action="store_true", help="Use only last 10% of subset.zip")
+    parser.add_argument("--hi", type=float, default=0.35, help="Hysteresis high probability threshold")
+    parser.add_argument("--lo", type=float, default=0.18, help="Hysteresis low probability threshold")
+    parser.add_argument("--output-json", default="evaluation_results.json", help="Output JSON path")
     evaluate(parser.parse_args())
