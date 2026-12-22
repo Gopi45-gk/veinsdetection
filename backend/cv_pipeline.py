@@ -1,7 +1,10 @@
 import os
 import time
+import json
 import base64
 import zipfile
+import urllib.request
+import urllib.error
 from typing import Dict, List, Any, Optional, Tuple
 import cv2
 import numpy as np
@@ -13,6 +16,11 @@ CUBITAL_DIR = os.path.join(BASE_DIR, "CUBITAL")
 MODEL_PATH = os.path.join(CUBITAL_DIR, "edgeai", "models", "unet_multi")
 SUBSET_ZIP_PATH = os.path.join(CUBITAL_DIR, "images", "subset.zip")
 SAMPLES_CACHE_DIR = os.path.join(BASE_DIR, "backend", "sample_images")
+
+ROBOFLOW_RGB_MODEL_ID = os.environ.get(
+    "ROBOFLOW_RGB_MODEL_ID", "pavithra-m-jgvwz/armvein-4eleb-1-deeplabv3plus-t1"
+)
+ROBOFLOW_RGB_FALLBACK_ID = "pavithra-m-jgvwz/armvein-4eleb/1"
 
 IMAGE_SIZE = 512
 UNRELIABLE_MSG = "Reliable vein identification could not be established. Please capture a suitable NIR image."
@@ -228,6 +236,81 @@ class VeinAnalysisPipeline:
             "angle_deg": float(acf_vals[2] * 180.0),
         }
         return class_mask, vein_prob_map, acf
+
+    @staticmethod
+    def _run_roboflow_rgb(resized_orig: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]:
+        """
+        Run Roboflow DeepLabV3+ semantic segmentation for RGB forearm images & live webcam frames.
+        Reads ROBOFLOW_API_KEY strictly from environment variables (never hardcoded).
+        Returns (vein_binary, vein_prob_map, arm_mask, error_msg).
+        """
+        api_key = os.environ.get("ROBOFLOW_API_KEY", "").strip()
+        if not api_key:
+            return None, None, None, "ROBOFLOW_API_KEY environment variable is not set."
+
+        ok, buf = cv2.imencode(".jpg", resized_orig, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            return None, None, None, "Failed to encode RGB image for Roboflow inference."
+        img_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+        last_err = None
+        response_data = None
+        endpoints = [
+            f"https://outline.roboflow.com/{ROBOFLOW_RGB_MODEL_ID}?api_key={api_key}",
+            f"https://serverless.roboflow.com/{ROBOFLOW_RGB_MODEL_ID}?api_key={api_key}",
+            f"https://outline.roboflow.com/{ROBOFLOW_RGB_FALLBACK_ID}?api_key={api_key}",
+            f"https://serverless.roboflow.com/{ROBOFLOW_RGB_FALLBACK_ID}?api_key={api_key}",
+        ]
+        for url in endpoints:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=img_b64.encode("ascii"),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    response_data = json.loads(resp.read().decode("utf-8"))
+                    break
+            except urllib.error.HTTPError as exc:
+                last_err = f"HTTP {exc.code}: {exc.reason}"
+            except Exception as exc:
+                last_err = str(exc)
+
+        if response_data is None:
+            return (
+                None,
+                None,
+                None,
+                f"Roboflow DeepLabV3+ endpoint unreachable ({last_err}). "
+                "If training was just started on Roboflow, wait for training to complete and retry.",
+            )
+
+        vein_binary = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+        vein_prob_map = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
+        arm_mask = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+
+        preds = response_data.get("predictions", [])
+        if isinstance(preds, list):
+            for pred in preds:
+                cls_name = str(pred.get("class", "")).lower()
+                conf = float(pred.get("confidence", 0.7))
+                pts = pred.get("points", [])
+                if not pts:
+                    continue
+                poly = np.array([[int(round(p["x"])), int(round(p["y"]))] for p in pts], dtype=np.int32)
+                if "vein" in cls_name:
+                    cv2.fillPoly(vein_binary, [poly], 1)
+                    temp = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
+                    cv2.fillPoly(temp, [poly], conf)
+                    vein_prob_map = np.maximum(vein_prob_map, temp)
+                elif "arm" in cls_name:
+                    cv2.fillPoly(arm_mask, [poly], 1)
+
+        if not np.any(arm_mask):
+            arm_mask = np.ones((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+
+        return vein_binary, vein_prob_map, arm_mask, None
 
     @staticmethod
     def _check_forearm_gate(
@@ -618,44 +701,113 @@ class VeinAnalysisPipeline:
         resized_orig, resized_gray, full_gray = self.preprocess_nir(img_bgr, is_nir=is_nir)
         quality = self.validate_image_quality(full_gray)
 
-        # Strict Modality Check (Section 5):
-        # Never use an NIR model on RGB input, and never fall back to Frangi/CLAHE as vein detection.
+        # Dual-Modality Routing:
+        # - RGB (upload or live webcam) -> Roboflow DeepLabV3+ (pavithra-m-jgvwz/armvein-4eleb-1-deeplabv3plus-t1)
+        # - NIR (upload or NIR camera)  -> CUBITAL Multi-Task U-Net
         if not is_nir:
-            empty = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+            t_inf0 = time.perf_counter()
+            vein_binary, vein_prob_map, arm_mask, rf_err = self._run_roboflow_rgb(resized_orig)
+            inference_ms = round((time.perf_counter() - t_inf0) * 1000.0, 1)
+
+            if rf_err is not None or vein_binary is None:
+                empty = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+                overlays = self._build_overlays(
+                    resized_orig,
+                    resized_gray,
+                    empty,
+                    empty,
+                    None,
+                    [],
+                    {"x_px": 256.0, "y_px": 256.0, "angle_deg": 0.0},
+                    gate_passed=False,
+                )
+                return {
+                    "scan_id": scan_id,
+                    "mode": "live_ai",
+                    "input_modality": "Visible-Light RGB (Roboflow DeepLabV3+)",
+                    "ranking_disabled": True,
+                    "gate_passed": False,
+                    "gate_failures": [rf_err or "Roboflow DeepLabV3+ inference failed."],
+                    "model_name": f"Roboflow DeepLabV3+ ({ROBOFLOW_RGB_MODEL_ID})",
+                    "processing_status": "roboflow_model_unavailable",
+                    "inference_time_ms": inference_ms,
+                    "total_pipeline_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "detected_veins_count": None,
+                    "model_confidence": None,
+                    "image_quality": quality,
+                    "antecubital_fossa": None,
+                    "candidates": [],
+                    "images": overlays,
+                    "warnings": [rf_err or "Roboflow DeepLabV3+ inference failed."],
+                    "scoring_methodology": UNRELIABLE_MSG,
+                    "clinical_disclaimer": "Decision-support prototype only. Clinical suitability must be confirmed by a qualified healthcare professional.",
+                }
+
+            quality = self.validate_image_quality(resized_gray, roi_mask=arm_mask)
+            candidates = self._extract_candidates(
+                vein_binary=vein_binary,
+                vein_prob_map=vein_prob_map,
+                enhanced_gray=resized_gray,
+                image_quality_score=quality["image_quality_score"],
+                eroded_arm=arm_mask,
+                is_nir=False,
+            )
+            acf = {"x_px": 256.0, "y_px": 256.0, "angle_deg": 0.0}
             overlays = self._build_overlays(
                 resized_orig,
                 resized_gray,
-                empty,
-                empty,
-                None,
-                [],
-                {"x_px": 256.0, "y_px": 256.0, "angle_deg": 0.0},
-                gate_passed=False,
+                vein_binary,
+                arm_mask,
+                vein_prob_map,
+                candidates,
+                acf,
+                gate_passed=True,
             )
-            unavail_msg = (
-                "Actual RGB vein segmentation is unavailable: no RGB-trained segmentation model is loaded "
-                "(only the 940nm NIR CUBITAL U-Net is available). Contrast enhancement / Frangi filtering is not "
-                "used as vein detection. Upload a genuine NIR forearm image or connect an 850-940nm NIR camera."
-            )
+            if len(candidates) == 0:
+                return {
+                    "scan_id": scan_id,
+                    "mode": "live_ai",
+                    "input_modality": "Visible-Light RGB (Roboflow DeepLabV3+)",
+                    "ranking_disabled": True,
+                    "gate_passed": True,
+                    "gate_failures": [UNRELIABLE_MSG],
+                    "model_name": f"Roboflow DeepLabV3+ ({ROBOFLOW_RGB_MODEL_ID})",
+                    "processing_status": "no_reliable_veins",
+                    "inference_time_ms": inference_ms,
+                    "total_pipeline_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "detected_veins_count": 0,
+                    "model_confidence": None,
+                    "image_quality": quality,
+                    "antecubital_fossa": acf,
+                    "candidates": [],
+                    "images": overlays,
+                    "warnings": [UNRELIABLE_MSG],
+                    "scoring_methodology": UNRELIABLE_MSG,
+                    "clinical_disclaimer": "Decision-support prototype only. Clinical suitability must be confirmed by a qualified healthcare professional.",
+                }
+            model_confidence = round(float(np.mean([c["segmentation_confidence"] for c in candidates])), 1)
             return {
                 "scan_id": scan_id,
                 "mode": "live_ai",
-                "input_modality": "Visible-Light RGB (No RGB Segmentation Model)",
-                "ranking_disabled": True,
-                "gate_passed": False,
-                "gate_failures": [unavail_msg],
-                "model_name": "Unavailable for RGB (CUBITAL U-Net is NIR-only)",
-                "processing_status": "rgb_model_unavailable",
-                "inference_time_ms": 0.0,
+                "input_modality": "Visible-Light RGB (Roboflow DeepLabV3+)",
+                "ranking_disabled": False,
+                "gate_passed": True,
+                "gate_failures": [],
+                "model_name": f"Roboflow DeepLabV3+ ({ROBOFLOW_RGB_MODEL_ID})",
+                "processing_status": "completed",
+                "inference_time_ms": inference_ms,
                 "total_pipeline_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                "detected_veins_count": None,
-                "model_confidence": None,
+                "detected_veins_count": len(candidates),
+                "model_confidence": model_confidence,
                 "image_quality": quality,
-                "antecubital_fossa": None,
-                "candidates": [],
+                "antecubital_fossa": acf,
+                "candidates": candidates,
                 "images": overlays,
-                "warnings": [unavail_msg],
-                "scoring_methodology": unavail_msg,
+                "warnings": list(quality["warnings"]),
+                "scoring_methodology": (
+                    "Weighted image-feature index: 35% Segmentation Confidence + 25% Visible Continuity + "
+                    "25% Local Contrast Visibility + 15% Normalized Apparent Width."
+                ),
                 "clinical_disclaimer": "Decision-support prototype only. Clinical suitability must be confirmed by a qualified healthcare professional.",
             }
 
