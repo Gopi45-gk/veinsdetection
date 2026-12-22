@@ -123,14 +123,21 @@ class VeinAnalysisPipeline:
         return float(np.std(hsv[:, :, 0])) < 10.0
 
     @staticmethod
-    def validate_image_quality(gray: np.ndarray) -> Dict[str, Any]:
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        mean_brightness = float(np.mean(gray))
-        contrast_std = float(np.std(gray))
+    def validate_image_quality(gray: np.ndarray, roi_mask: Optional[np.ndarray] = None) -> Dict[str, Any]:
+        lap = cv2.Laplacian(gray, cv2.CV_64F)
+        if roi_mask is not None and np.any(roi_mask == 1):
+            roi_bool = roi_mask == 1
+            lap_var = float(lap[roi_bool].var())
+            mean_brightness = float(np.mean(gray[roi_bool]))
+            contrast_std = float(np.std(gray[roi_bool]))
+        else:
+            lap_var = float(lap.var())
+            mean_brightness = float(np.mean(gray))
+            contrast_std = float(np.std(gray))
 
-        sharpness_score = min(100.0, (lap_var / 120.0) * 100.0)
+        sharpness_score = min(100.0, (lap_var / 90.0) * 100.0)
         brightness_score = max(0.0, 100.0 - abs(mean_brightness - 125.0) * 0.9)
-        contrast_score = min(100.0, (contrast_std / 55.0) * 100.0)
+        contrast_score = min(100.0, (contrast_std / 45.0) * 100.0)
         quality_score = round(0.40 * sharpness_score + 0.30 * brightness_score + 0.30 * contrast_score, 1)
 
         warnings: List[str] = []
@@ -284,13 +291,16 @@ class VeinAnalysisPipeline:
 
     @staticmethod
     def _rgb_vesselness_prob(resized_gray: np.ndarray, eroded_arm: np.ndarray) -> np.ndarray:
-        """Compute normalized Frangi tubular vesselness probability map strictly inside eroded forearm ROI."""
+        """Compute percentile-normalized Frangi tubular vesselness strictly inside eroded forearm ROI."""
         img_float = resized_gray.astype(np.float32) / 255.0
-        vesselness = frangi(img_float, sigmas=range(2, 7, 1), black_ridges=True)
+        vesselness = frangi(img_float, sigmas=range(1, 6, 1), black_ridges=True)
         in_arm = vesselness * eroded_arm.astype(np.float32)
-        vmax = float(np.max(in_arm))
-        if vmax > 1e-6:
-            in_arm = in_arm / vmax
+        arm_vals = in_arm[eroded_arm == 1]
+        if len(arm_vals) > 0:
+            # Use 99.5th percentile so a single dark knuckle/crease shadow does not suppress forearm veins
+            p995 = float(np.percentile(arm_vals, 99.5))
+            if p995 > 1e-6:
+                in_arm = in_arm / p995
         return np.clip(in_arm, 0.0, 1.0).astype(np.float32)
 
     @staticmethod
@@ -403,6 +413,7 @@ class VeinAnalysisPipeline:
         enhanced_gray: np.ndarray,
         image_quality_score: float,
         eroded_arm: np.ndarray,
+        is_nir: bool = True,
     ) -> List[Dict[str, Any]]:
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(vein_binary, connectivity=8)
 
@@ -417,12 +428,14 @@ class VeinAnalysisPipeline:
             x, y, w, h, _ = stats[label_idx]
             diag = float(np.hypot(w, h))
 
-            if area < 140 or diag < 32.0:
+            min_area = 140 if is_nir else 95
+            min_diag = 32.0 if is_nir else 26.0
+            if area < min_area or diag < min_diag:
                 continue
 
             comp_mask = (labels == label_idx).astype(np.uint8)
             branches, skel_len_px, anchor = self._trace_skeleton_branches(comp_mask)
-            if skel_len_px < 24 or not branches:
+            if skel_len_px < (24 if is_nir else 20) or not branches:
                 continue
 
             cx, cy = centroids[label_idx]
@@ -493,21 +506,22 @@ class VeinAnalysisPipeline:
         label_positions = self._resolve_label_positions([tuple(c["anchor"]) for c in raw_candidates])
         top_score = raw_candidates[0]["assessment_score"] if raw_candidates else 0.0
 
+        model_src = "CUBITAL U-Net" if is_nir else "RGB Green-Channel Vesselness"
         for idx, cand in enumerate(raw_candidates):
             cand["vein_id"] = f"Vein {idx + 1}"
             cand["label_pos"] = [label_positions[idx][0], label_positions[idx][1]]
             cand["rank"] = idx + 1
             if idx == 0:
                 cand["rationale"] = (
-                    f"Highest image-based assessment score ({cand['assessment_score']}/100) from CUBITAL U-Net "
-                    f"({cand['segmentation_confidence']}% mean vein probability, {cand['branch_count']} traced branch(es)). "
-                    "Requires clinical verification."
+                    f"Most visible candidate ({cand['assessment_score']}/100) from {model_src} "
+                    f"({cand['segmentation_confidence']}% confidence, {cand['branch_count']} traced branch(es)). "
+                    "Clinical suitability must be verified by a healthcare professional."
                 )
             else:
                 delta = round(top_score - cand["assessment_score"], 1)
                 cand["rationale"] = (
-                    f"Ranked #{idx + 1} ({delta} pts below Vein 1) with {cand['segmentation_confidence']}% U-Net probability "
-                    f"and {cand['branch_count']} traced branch(es)."
+                    f"Candidate #{idx + 1} ({delta} pts below Vein 1) from {model_src} with "
+                    f"{cand['segmentation_confidence']}% confidence and {cand['branch_count']} traced branch(es)."
                 )
 
         return raw_candidates
@@ -631,13 +645,16 @@ class VeinAnalysisPipeline:
             model_label = "CUBITAL Multi-Task U-Net"
         else:
             acf = {"x_px": 256.0, "y_px": 256.0, "angle_deg": 0.0}
-            gate_passed, gate_failures, eroded_arm, _ = self._check_forearm_gate(
+            gate_passed, gate_failures, eroded_arm, raw_arm = self._check_forearm_gate(
                 resized_orig=resized_orig,
                 resized_gray=resized_gray,
                 quality=quality,
                 is_nir=False,
                 unet_class_mask=None,
             )
+            if gate_passed:
+                # Re-evaluate quality strictly inside the forearm ROI so clean studio backgrounds don't penalize sharpness
+                quality = self.validate_image_quality(resized_gray, roi_mask=raw_arm)
             vein_prob_map = self._rgb_vesselness_prob(resized_gray, eroded_arm) if gate_passed else None
             modality_label = "Visible-Light RGB (Green-Channel Vesselness)"
             model_label = "RGB Green-Channel Frangi Vesselness (No NIR)"
@@ -679,6 +696,7 @@ class VeinAnalysisPipeline:
             enhanced_gray=resized_gray,
             image_quality_score=quality["image_quality_score"],
             eroded_arm=eroded_arm,
+            is_nir=is_nir,
         )
 
         overlays = self._build_overlays(
