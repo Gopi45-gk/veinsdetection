@@ -678,75 +678,41 @@ export default function ImageWorkspace({
               </div>
             )}
 
-            {/* Interactive SVG Centerlines & Non-Overlapping Vein Labels (ONLY when gate passed) */}
-            {showOverlay && scanResult?.gate_passed !== false && (showCenterlines || showLabels) && candidates.length > 0 && (
+            {/* Interactive SVG Candidate Labels (pixel mask is rendered in overlay_image; no decorative polylines) */}
+            {showOverlay && scanResult?.gate_passed !== false && showLabels && candidates.length > 0 && (
               <svg viewBox="0 0 512 512" className="absolute inset-0 w-full h-full pointer-events-none">
                 {candidates.map((c) => {
                   const isSel = selectedVeinId === c.vein_id;
                   const stroke = c.rank === 1 ? '#20C997' : isSel ? '#00D4FF' : '#268FFF';
-                  const branches = c.centerline_branches || (c.centerline ? [c.centerline] : []);
                   const anchor = c.anchor || c.centroid || [0, 0];
-                  const labelPos = c.label_pos || [Math.min(420, anchor[0] + 10), Math.max(8, anchor[1] - 14)];
+                  const labelPos = c.label_pos || [Math.min(410, anchor[0] + 10), Math.max(8, anchor[1] - 14)];
                   return (
-                    <g key={c.vein_id}>
-                      {showCenterlines &&
-                        branches.map((branch, bIdx) => {
-                          const ptsStr = branch.map((p) => `${p[0]},${p[1]}`).join(' ');
-                          return ptsStr ? (
-                            <polyline
-                              key={bIdx}
-                              points={ptsStr}
-                              fill="none"
-                              stroke={stroke}
-                              strokeWidth={isSel ? 3.5 : 2.2}
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                          ) : null;
-                        })}
-                      {showLabels && (
-                        <g
-                          className="pointer-events-auto cursor-pointer"
-                          onClick={() => onSelectVein(c.vein_id)}
-                        >
-                          <circle
-                            cx={anchor[0]}
-                            cy={anchor[1]}
-                            r={isSel ? 6 : 4}
-                            fill={stroke}
-                            stroke="#07111F"
-                            strokeWidth="1.5"
-                          />
-                          <line
-                            x1={anchor[0]}
-                            y1={anchor[1]}
-                            x2={labelPos[0]}
-                            y2={labelPos[1] + 9}
-                            stroke={stroke}
-                            strokeWidth="1"
-                          />
-                          <rect
-                            x={labelPos[0]}
-                            y={labelPos[1]}
-                            width="68"
-                            height="18"
-                            rx="4"
-                            fill="#07111F"
-                            fillOpacity="0.90"
-                            stroke={stroke}
-                            strokeWidth="1"
-                          />
-                          <text
-                            x={labelPos[0] + 6}
-                            y={labelPos[1] + 13}
-                            fill="#F3F7FC"
-                            fontSize="11"
-                            fontFamily="JetBrains Mono, monospace"
-                          >
-                            {c.vein_id}
-                          </text>
-                        </g>
-                      )}
+                    <g
+                      key={c.vein_id}
+                      className="pointer-events-auto cursor-pointer"
+                      onClick={() => onSelectVein(c.vein_id)}
+                    >
+                      <circle cx={anchor[0]} cy={anchor[1]} r={isSel ? 5 : 3} fill={stroke} />
+                      <rect
+                        x={labelPos[0]}
+                        y={labelPos[1]}
+                        width="86"
+                        height="18"
+                        rx="4"
+                        fill="#07111F"
+                        fillOpacity="0.90"
+                        stroke={stroke}
+                        strokeWidth="1"
+                      />
+                      <text
+                        x={labelPos[0] + 5}
+                        y={labelPos[1] + 13}
+                        fill="#F3F7FC"
+                        fontSize="10"
+                        fontFamily="JetBrains Mono, monospace"
+                      >
+                        {c.vein_id}
+                      </text>
                     </g>
                   );
                 })}

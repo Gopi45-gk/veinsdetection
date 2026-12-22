@@ -7,7 +7,6 @@ import cv2
 import numpy as np
 import tensorflow as tf
 from skimage.morphology import skeletonize
-from skimage.filters import frangi
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CUBITAL_DIR = os.path.join(BASE_DIR, "CUBITAL")
@@ -506,21 +505,21 @@ class VeinAnalysisPipeline:
         label_positions = self._resolve_label_positions([tuple(c["anchor"]) for c in raw_candidates])
         top_score = raw_candidates[0]["assessment_score"] if raw_candidates else 0.0
 
-        model_src = "CUBITAL U-Net" if is_nir else "RGB Green-Channel Vesselness"
+        model_src = "CUBITAL Multi-Task U-Net (NIR)"
         for idx, cand in enumerate(raw_candidates):
-            cand["vein_id"] = f"Vein {idx + 1}"
+            cand["vein_id"] = f"Candidate {idx + 1}"
             cand["label_pos"] = [label_positions[idx][0], label_positions[idx][1]]
             cand["rank"] = idx + 1
             if idx == 0:
                 cand["rationale"] = (
-                    f"Most visible candidate ({cand['assessment_score']}/100) from {model_src} "
+                    f"Most visible vein candidate ({cand['assessment_score']}/100) from {model_src} "
                     f"({cand['segmentation_confidence']}% confidence, {cand['branch_count']} traced branch(es)). "
-                    "Clinical suitability must be verified by a healthcare professional."
+                    "Clinical suitability must be confirmed by a qualified healthcare professional."
                 )
             else:
                 delta = round(top_score - cand["assessment_score"], 1)
                 cand["rationale"] = (
-                    f"Candidate #{idx + 1} ({delta} pts below Vein 1) from {model_src} with "
+                    f"Candidate #{idx + 1} ({delta} pts below Candidate 1) from {model_src} with "
                     f"{cand['segmentation_confidence']}% confidence and {cand['branch_count']} traced branch(es)."
                 )
 
@@ -550,38 +549,28 @@ class VeinAnalysisPipeline:
 
         overlay = resized_orig.copy()
         if gate_passed and len(candidates) > 0:
-            arm_bool = eroded_arm == 1
+            # Overlay follows ONLY the actual model-predicted vein pixels (no decorative polylines)
             vein_bool = vein_binary == 1
-            overlay[arm_bool] = cv2.addWeighted(resized_orig, 0.90, mask_vis, 0.10, 0)[arm_bool]
-            overlay[vein_bool] = cv2.addWeighted(resized_orig, 0.40, mask_vis, 0.60, 0)[vein_bool]
+            overlay[vein_bool] = cv2.addWeighted(resized_orig, 0.30, mask_vis, 0.70, 0)[vein_bool]
 
             for cand in candidates:
                 is_top = cand.get("rank") == 1
                 color = (151, 201, 32) if is_top else (255, 212, 0)
-                for branch in cand["centerline_branches"]:
-                    if len(branch) >= 2:
-                        arr = np.array(branch, dtype=np.int32).reshape((-1, 1, 2))
-                        cv2.polylines(overlay, [arr], False, color, 2, cv2.LINE_AA)
-
                 ax, ay = cand["anchor"]
                 lx, ly = cand["label_pos"]
-                cv2.circle(overlay, (ax, ay), 4, color, -1)
-                cv2.line(overlay, (ax, ay), (lx, ly + 9), color, 1, cv2.LINE_AA)
-                cv2.rectangle(overlay, (lx, ly), (lx + 68, ly + 18), (11, 25, 41), -1)
-                cv2.rectangle(overlay, (lx, ly), (lx + 68, ly + 18), color, 1)
+                cv2.circle(overlay, (ax, ay), 3, color, -1)
+                cv2.rectangle(overlay, (lx, ly), (lx + 86, ly + 18), (11, 25, 41), -1)
+                cv2.rectangle(overlay, (lx, ly), (lx + 86, ly + 18), color, 1)
                 cv2.putText(
                     overlay,
                     cand["vein_id"],
-                    (lx + 6, ly + 13),
+                    (lx + 5, ly + 13),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.42,
+                    0.38,
                     (243, 247, 252),
                     1,
                     cv2.LINE_AA,
                 )
-
-            fx, fy = int(acf["x_px"]), int(acf["y_px"])
-            cv2.drawMarker(overlay, (fx, fy), (66, 185, 245), cv2.MARKER_CROSS, 14, 2)
 
         clahe_bgr = cv2.cvtColor(resized_gray, cv2.COLOR_GRAY2BGR)
         return {
@@ -629,35 +618,60 @@ class VeinAnalysisPipeline:
         resized_orig, resized_gray, full_gray = self.preprocess_nir(img_bgr, is_nir=is_nir)
         quality = self.validate_image_quality(full_gray)
 
+        # Strict Modality Check (Section 5):
+        # Never use an NIR model on RGB input, and never fall back to Frangi/CLAHE as vein detection.
+        if not is_nir:
+            empty = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+            overlays = self._build_overlays(
+                resized_orig,
+                resized_gray,
+                empty,
+                empty,
+                None,
+                [],
+                {"x_px": 256.0, "y_px": 256.0, "angle_deg": 0.0},
+                gate_passed=False,
+            )
+            unavail_msg = (
+                "Actual RGB vein segmentation is unavailable: no RGB-trained segmentation model is loaded "
+                "(only the 940nm NIR CUBITAL U-Net is available). Contrast enhancement / Frangi filtering is not "
+                "used as vein detection. Upload a genuine NIR forearm image or connect an 850-940nm NIR camera."
+            )
+            return {
+                "scan_id": scan_id,
+                "mode": "live_ai",
+                "input_modality": "Visible-Light RGB (No RGB Segmentation Model)",
+                "ranking_disabled": True,
+                "gate_passed": False,
+                "gate_failures": [unavail_msg],
+                "model_name": "Unavailable for RGB (CUBITAL U-Net is NIR-only)",
+                "processing_status": "rgb_model_unavailable",
+                "inference_time_ms": 0.0,
+                "total_pipeline_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "detected_veins_count": None,
+                "model_confidence": None,
+                "image_quality": quality,
+                "antecubital_fossa": None,
+                "candidates": [],
+                "images": overlays,
+                "warnings": [unavail_msg],
+                "scoring_methodology": unavail_msg,
+                "clinical_disclaimer": "Decision-support prototype only. Clinical suitability must be confirmed by a qualified healthcare professional.",
+            }
+
         t_inf0 = time.perf_counter()
-        if is_nir:
-            if not self.model_loaded or self.infer_fn is None:
-                raise RuntimeError(f"CUBITAL AI model is not loaded: {self.load_error}")
-            class_mask, vein_prob_map, acf = self._run_unet(resized_gray)
-            gate_passed, gate_failures, eroded_arm, _ = self._check_forearm_gate(
-                resized_orig=resized_orig,
-                resized_gray=resized_gray,
-                quality=quality,
-                is_nir=True,
-                unet_class_mask=class_mask,
-            )
-            modality_label = "NIR / Grayscale (CUBITAL U-Net)"
-            model_label = "CUBITAL Multi-Task U-Net"
-        else:
-            acf = {"x_px": 256.0, "y_px": 256.0, "angle_deg": 0.0}
-            gate_passed, gate_failures, eroded_arm, raw_arm = self._check_forearm_gate(
-                resized_orig=resized_orig,
-                resized_gray=resized_gray,
-                quality=quality,
-                is_nir=False,
-                unet_class_mask=None,
-            )
-            if gate_passed:
-                # Re-evaluate quality strictly inside the forearm ROI so clean studio backgrounds don't penalize sharpness
-                quality = self.validate_image_quality(resized_gray, roi_mask=raw_arm)
-            vein_prob_map = self._rgb_vesselness_prob(resized_gray, eroded_arm) if gate_passed else None
-            modality_label = "Visible-Light RGB (Green-Channel Vesselness)"
-            model_label = "RGB Green-Channel Frangi Vesselness (No NIR)"
+        if not self.model_loaded or self.infer_fn is None:
+            raise RuntimeError(f"CUBITAL AI model is not loaded: {self.load_error}")
+        class_mask, vein_prob_map, acf = self._run_unet(resized_gray)
+        gate_passed, gate_failures, eroded_arm, _ = self._check_forearm_gate(
+            resized_orig=resized_orig,
+            resized_gray=resized_gray,
+            quality=quality,
+            is_nir=True,
+            unet_class_mask=class_mask,
+        )
+        modality_label = "NIR / Grayscale (CUBITAL U-Net)"
+        model_label = "CUBITAL Multi-Task U-Net"
 
         if not gate_passed:
             inference_ms = round((time.perf_counter() - t_inf0) * 1000.0, 1)

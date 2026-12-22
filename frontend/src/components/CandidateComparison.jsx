@@ -75,7 +75,7 @@ export default function CandidateComparison({
                 </div>
                 {isTop && (
                   <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#20C997]">
-                    <Award className="w-3.5 h-3.5" /> Top Ranked
+                    <Award className="w-3.5 h-3.5" /> Most visible vein candidate
                   </span>
                 )}
               </div>
